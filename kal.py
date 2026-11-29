@@ -25,7 +25,7 @@ def calc_metrics(y_true, y_pred):
 
 
 class SimpleGradientBoosting:
-    def __init__(self, n_estimators=500, learning_rate=0.05, max_depth=3,
+    def __init__(self, n_estimators=600, learning_rate=0.05, max_depth=3,
                  min_samples_leaf=20, max_bins=64, l2_reg=1.0,
                  subsample=0.8, colsample=0.5, early_stopping_rounds=25, seed=42):
         self.n_estimators = n_estimators
@@ -240,11 +240,13 @@ X_val, y_val           = data.loc[val_mask, feature_cols].to_numpy(dtype=np.floa
 X_trainval, y_trainval = data.loc[trainval_mask, feature_cols].to_numpy(dtype=np.float64), data.loc[trainval_mask, 'cbh'].to_numpy(dtype=np.float64)
 X_test, y_test         = data.loc[test_mask, feature_cols].to_numpy(dtype=np.float64),     data.loc[test_mask, 'cbh'].to_numpy(dtype=np.float64)
 
-# 3. Полный детерминированный перебор по сетке (18 комбинаций)
+# 3. Детерминированный перебор по расширенной сетке (48 комбинаций)
 param_grid = {
     'max_depth': [2, 3, 4],
-    'min_samples_leaf': [20, 50],
-    'l2_reg': [1.0, 10.0, 30.0],
+    'min_samples_leaf': [20, 60],
+    'l2_reg': [1.0, 25.0],
+    'colsample': [0.3, 0.7],
+    'learning_rate': [0.03, 0.06],
 }
 keys = list(param_grid.keys())
 trials = [dict(zip(keys, vals)) for vals in itertools.product(*param_grid.values())]
@@ -256,11 +258,9 @@ best_trees = 1
 
 for params in trials:
     m = SimpleGradientBoosting(
-        n_estimators=500,
-        learning_rate=0.05,
+        n_estimators=600,
         max_bins=64,
         subsample=0.8,
-        colsample=0.5,
         early_stopping_rounds=25,
         seed=42,
         **params
@@ -277,10 +277,8 @@ for params in trials:
 # 4. Финальное обучение и оценка
 final_model = SimpleGradientBoosting(
     n_estimators=best_trees,
-    learning_rate=0.05,
     max_bins=64,
     subsample=0.8,
-    colsample=0.5,
     early_stopping_rounds=None,
     seed=42,
     **best_params
@@ -305,7 +303,16 @@ summary = pd.DataFrame([
 overfit_pct = (m_test['RMSE'] - m_tv['RMSE']) / m_tv['RMSE'] * 100.0
 r2_drop = m_tv['R2'] - m_test['R2']
 
-print(f"Лучшие параметры: {best_params}, деревьев: {best_trees}")
-print(summary.round({'RMSE': 1, 'MAE': 1, 'R2': 3, 'Pearson_r': 3, 'Bias': 1}).to_string(index=False))
-print(f"Разрыв RMSE (Test vs Train+Val): {m_test['RMSE'] - m_tv['RMSE']:+.1f} м ({overfit_pct:+.1f}%)")
-print(f"Падение R2 (Train+Val -> Test): {r2_drop:+.3f}")
+params_str = ", ".join(f"{k}={v}" for k, v in best_params.items())
+report_lines = [
+    f"Подобранные параметры: {params_str}, деревьев={best_trees}",
+    summary.round({'RMSE': 1, 'MAE': 1, 'R2': 3, 'Pearson_r': 3, 'Bias': 1}).to_string(index=False),
+    f"Разрыв RMSE (Test vs Train+Val): {m_test['RMSE'] - m_tv['RMSE']:+.1f} м ({overfit_pct:+.1f}%)",
+    f"Падение R2 (Train+Val -> Test): {r2_drop:+.3f}",
+]
+report_text = "\n".join(report_lines)
+
+print(report_text)
+
+with open('results.txt', 'w', encoding='utf-8') as f:
+    f.write(report_text + '\n')
