@@ -1,49 +1,28 @@
-import time
 import warnings
 warnings.filterwarnings("ignore")
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import optuna
 
-from sklearn.base import BaseEstimator, RegressorMixin, TransformerMixin
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import TransformedTargetRegressor
-from sklearn.cross_decomposition import PLSRegression
-from sklearn.decomposition import PCA
-from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.kernel_ridge import KernelRidge
-from sklearn.linear_model import BayesianRidge, ElasticNet, Ridge, RidgeCV, SGDRegressor
+from sklearn.linear_model import RidgeCV
 from sklearn.metrics import mean_squared_error
 from sklearn.model_selection import GroupKFold
-from sklearn.neighbors import KNeighborsRegressor
-from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
-from sklearn.svm import SVR
-from sklearn.tree import DecisionTreeRegressor, ExtraTreeRegressor
-
-try:
-    import lightgbm as lgb
-    HAS_LGBM = True
-except ImportError:
-    HAS_LGBM = False
-
-try:
-    import xgboost as xgb
-    HAS_XGB = True
-except ImportError:
-    HAS_XGB = False
-
-try:
-    from catboost import CatBoostRegressor
-    HAS_CATBOOST = True
-except ImportError:
-    HAS_CATBOOST = False
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 EMB_PATH = "embeddings_tft_temp_800_200.csv"
 CBH_PATH = "cloud_bottom_height.csv"
+SCATTER_PATH = "bottom_scatter.png"
+RESULTS_PATH = "results_bottom.txt"
 RANDOM_STATE = 42
 
 
@@ -68,19 +47,6 @@ class GlobalScaler(BaseEstimator, TransformerMixin):
 
     def transform(self, X):
         return (X - self.mean_) / self.scale_
-
-
-class PLSWrapper(BaseEstimator, RegressorMixin):
-    def __init__(self, n_components=30):
-        self.n_components = n_components
-
-    def fit(self, X, y):
-        self.model_ = PLSRegression(n_components=min(self.n_components, X.shape[1]))
-        self.model_.fit(X, y)
-        return self
-
-    def predict(self, X):
-        return self.model_.predict(X).ravel()
 
 
 def load_and_prepare():
@@ -136,7 +102,6 @@ def load_and_prepare():
         offset_scores[off] = rmse(y_sub, oof)
 
     best_off = min(offset_scores, key=offset_scores.get)
-    print(f"Выбранный сдвиг окна эмбеддингов: {best_off:+d}h (CV RMSE: {offset_scores[best_off]:.2f})")
 
     emb_df["target_ts"] = emb_df["timestamp_end_utc"].astype(np.int64) + best_off * 3600
     emb_clean = emb_df.sort_values("target_ts").drop_duplicates(subset=["grid_id", "target_ts"])
@@ -155,93 +120,29 @@ def load_and_prepare():
     return df, te_cols
 
 
-def build_optuna_model(model_type, params, seed=RANDOM_STATE):
+def build_kernel_ridge(params):
     scaler_cls = GlobalScaler if params.get("scaler", "global") == "global" else StandardScaler
-
-    if model_type == "Ridge":
-        return TransformedTargetRegressor(
-            regressor=Pipeline([("sc", scaler_cls()), ("m", Ridge(alpha=params["alpha"]))]),
-            transformer=StandardScaler(),
-        )
-    if model_type == "ElasticNet":
-        return TransformedTargetRegressor(
-            regressor=Pipeline([
-                ("sc", scaler_cls()),
-                ("m", ElasticNet(alpha=params["alpha"], l1_ratio=params["l1_ratio"], max_iter=4000, random_state=seed)),
-            ]),
-            transformer=StandardScaler(),
-        )
-    if model_type == "KernelRidge":
-        return TransformedTargetRegressor(
-            regressor=Pipeline([
-                ("sc", scaler_cls()),
-                ("m", KernelRidge(kernel=params["kernel"], alpha=params["alpha"], gamma=params["gamma"])),
-            ]),
-            transformer=StandardScaler(),
-        )
-    if model_type == "SVR":
-        return TransformedTargetRegressor(
-            regressor=Pipeline([
-                ("sc", scaler_cls()),
-                ("m", SVR(kernel="rbf", C=params["C"], gamma=params["gamma"], epsilon=params["epsilon"])),
-            ]),
-            transformer=StandardScaler(),
-        )
-    if model_type == "MLP":
-        arch_map = {
-            "256_128_64": (256, 128, 64),
-            "256_128": (256, 128),
-            "128_64": (128, 64),
-        }
-        pipe = Pipeline([
+    return TransformedTargetRegressor(
+        regressor=Pipeline([
             ("sc", scaler_cls()),
-            ("m", MLPRegressor(
-                hidden_layer_sizes=arch_map[params["arch"]],
-                activation=params["activation"],
-                alpha=params["alpha"],
-                batch_size=256,
-                learning_rate_init=params["lr"],
-                max_iter=120,
-                early_stopping=True,
-                validation_fraction=0.1,
-                n_iter_no_change=8,
-                random_state=seed,
-            )),
-        ])
-        if params["target_mode"] == "centered":
-            return TransformedTargetRegressor(regressor=pipe, transformer=StandardScaler(with_std=False))
-        return pipe
+            ("m", KernelRidge(kernel=params["kernel"], alpha=params["alpha"], gamma=params["gamma"])),
+        ]),
+        transformer=StandardScaler(),
+    )
 
 
-def tune_model_optuna(model_type, X_tv, y_tv, splits, n_trials):
-    t0 = time.time()
-
+def tune_kernel_ridge(X_tv, y_tv, splits, n_trials=35):
     def objective(trial):
-        params = {"scaler": trial.suggest_categorical("scaler", ["global", "standard"])}
-
-        if model_type == "Ridge":
-            params["alpha"] = trial.suggest_float("alpha", 1e-1, 1e4, log=True)
-        elif model_type == "ElasticNet":
-            params["alpha"] = trial.suggest_float("alpha", 1e-4, 2.0, log=True)
-            params["l1_ratio"] = trial.suggest_float("l1_ratio", 0.05, 0.95)
-        elif model_type == "KernelRidge":
-            params["kernel"] = trial.suggest_categorical("kernel", ["rbf", "laplacian"])
-            params["alpha"] = trial.suggest_float("alpha", 0.05, 5.0, log=True)
-            params["gamma"] = trial.suggest_float("gamma", 2e-4, 2e-2, log=True)
-        elif model_type == "SVR":
-            params["C"] = trial.suggest_float("C", 0.5, 8.0, log=True)
-            params["gamma"] = trial.suggest_float("gamma", 2e-4, 1e-2, log=True)
-            params["epsilon"] = trial.suggest_float("epsilon", 0.05, 0.3)
-        elif model_type == "MLP":
-            params["arch"] = trial.suggest_categorical("arch", ["256_128_64", "256_128", "128_64"])
-            params["activation"] = trial.suggest_categorical("activation", ["relu", "tanh"])
-            params["target_mode"] = trial.suggest_categorical("target_mode", ["raw", "centered"])
-            params["alpha"] = trial.suggest_float("alpha", 1.0, 50.0, log=True)
-            params["lr"] = trial.suggest_float("lr", 5e-4, 4e-3, log=True)
+        params = {
+            "scaler": trial.suggest_categorical("scaler", ["global", "standard"]),
+            "kernel": trial.suggest_categorical("kernel", ["rbf", "laplacian"]),
+            "alpha": trial.suggest_float("alpha", 0.05, 5.0, log=True),
+            "gamma": trial.suggest_float("gamma", 2e-4, 2e-2, log=True),
+        }
 
         oof = np.zeros(len(X_tv))
         for step, (tr_idx, va_idx) in enumerate(splits):
-            model = build_optuna_model(model_type, params, seed=RANDOM_STATE + step)
+            model = build_kernel_ridge(params)
             model.fit(X_tv[tr_idx], y_tv[tr_idx])
             oof[va_idx] = model.predict(X_tv[va_idx])
 
@@ -254,147 +155,33 @@ def tune_model_optuna(model_type, X_tv, y_tv, splits, n_trials):
 
         return rmse(y_tv, oof)
 
-    def progress_cb(study, trial):
-        if (trial.number + 1) % 5 == 0 or (trial.number + 1) == n_trials:
-            try:
-                best_str = f"{study.best_value:.2f}"
-            except ValueError:
-                best_str = "n/a"
-            print(f"  [{model_type}] {trial.number + 1}/{n_trials} ({time.time() - t0:.1f}с) | лучший Val RMSE: {best_str}", flush=True)
-
     study = optuna.create_study(
         direction="minimize",
         sampler=optuna.samplers.TPESampler(seed=RANDOM_STATE),
         pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=1),
     )
-    study.optimize(objective, n_trials=n_trials, callbacks=[progress_cb], show_progress_bar=False)
+    study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
     return study.best_value, study.best_params
 
 
-def build_other_factories():
-    """Все остальные модели (включая Perceptron, RandomTree и ExtraTree)."""
-    factories = {
-        "Perceptron_Linear": lambda seed, n_est=None: TransformedTargetRegressor(
-            regressor=Pipeline([
-                ("sc", GlobalScaler()),
-                ("m", SGDRegressor(loss="squared_error", penalty="l2", alpha=0.05, max_iter=2000, tol=1e-4, random_state=seed)),
-            ]),
-            transformer=StandardScaler(),
-        ),
-        "Perceptron_1Layer": lambda seed, n_est=None: Pipeline([
-            ("sc", GlobalScaler()),
-            ("m", MLPRegressor(
-                hidden_layer_sizes=(100,),
-                activation="relu",
-                alpha=5.0,
-                batch_size=256,
-                learning_rate_init=1e-3,
-                max_iter=150,
-                early_stopping=True,
-                validation_fraction=0.1,
-                n_iter_no_change=10,
-                random_state=seed,
-            )),
-        ]),
-        "RandomTree": lambda seed, n_est=None: DecisionTreeRegressor(
-            splitter="random", max_depth=6, min_samples_leaf=40, random_state=seed
-        ),
-        "ExtraTree": lambda seed, n_est=None: ExtraTreeRegressor(
-            max_depth=6, min_samples_leaf=40, random_state=seed
-        ),
-        "BayesianRidge": lambda seed, n_est=None: TransformedTargetRegressor(
-            regressor=Pipeline([("sc", GlobalScaler()), ("m", BayesianRidge())]),
-            transformer=StandardScaler(),
-        ),
-        "PLS_30": lambda seed, n_est=None: Pipeline([
-            ("sc", StandardScaler()),
-            ("m", PLSWrapper(n_components=30)),
-        ]),
-        "KNN_Cosine": lambda seed, n_est=None: Pipeline([
-            ("sc", StandardScaler()),
-            ("m", KNeighborsRegressor(n_neighbors=40, weights="distance", metric="cosine", n_jobs=-1)),
-        ]),
-        "KNN_Global_Cos": lambda seed, n_est=None: Pipeline([
-            ("sc", GlobalScaler()),
-            ("m", KNeighborsRegressor(n_neighbors=40, weights="distance", metric="cosine", n_jobs=-1)),
-        ]),
-        "ExtraTrees": lambda seed, n_est=None: ExtraTreesRegressor(
-            n_estimators=500, max_depth=14, min_samples_leaf=15, max_features=0.4, random_state=seed, n_jobs=-1
-        ),
-        "ExtraTrees_PCA25": lambda seed, n_est=None: Pipeline([
-            ("sc", GlobalScaler()),
-            ("pca", PCA(n_components=25, random_state=seed)),
-            ("m", ExtraTreesRegressor(n_estimators=500, max_depth=14, min_samples_leaf=15, max_features=0.5, random_state=seed, n_jobs=-1)),
-        ]),
-        "RandomForest": lambda seed, n_est=None: RandomForestRegressor(
-            n_estimators=400, max_depth=12, min_samples_leaf=20, max_features=0.35, random_state=seed, n_jobs=-1
-        ),
-        "HistGBR": lambda seed, n_est=None: HistGradientBoostingRegressor(
-            max_iter=n_est if n_est is not None else 1000,
-            learning_rate=0.02, max_depth=4, max_leaf_nodes=15, min_samples_leaf=60,
-            l2_regularization=25.0, early_stopping=(n_est is None), n_iter_no_change=40, random_state=seed,
-        ),
-    }
-
-    if HAS_LGBM:
-        factories["LightGBM"] = lambda seed, n_est=None: lgb.LGBMRegressor(
-            n_estimators=n_est if n_est is not None else 2500,
-            learning_rate=0.02, max_depth=4, num_leaves=15, colsample_bytree=0.4,
-            subsample=0.8, subsample_freq=1, min_child_samples=60,
-            reg_alpha=5.0, reg_lambda=30.0, random_state=seed, n_jobs=-1, verbose=-1,
-        )
-    if HAS_CATBOOST:
-        factories["CatBoost"] = lambda seed, n_est=None: CatBoostRegressor(
-            iterations=n_est if n_est is not None else 3000,
-            learning_rate=0.025, depth=5, l2_leaf_reg=20.0,
-            random_seed=seed, early_stopping_rounds=100 if n_est is None else None, verbose=0,
-        )
-    if HAS_XGB:
-        factories["XGBoost"] = lambda seed, n_est=None: xgb.XGBRegressor(
-            n_estimators=n_est if n_est is not None else 2500,
-            learning_rate=0.02, max_depth=4, colsample_bytree=0.4, subsample=0.8,
-            min_child_weight=30, reg_alpha=5.0, reg_lambda=30.0, eval_metric="rmse",
-            early_stopping_rounds=80 if n_est is None else None, random_state=seed, n_jobs=-1,
-        )
-    return factories
-
-
-def evaluate_other_models(factories, X_tv, y_tv, splits):
-    oof_preds = {name: np.zeros(len(X_tv)) for name in factories}
-    best_iters = {name: [] for name in factories}
-
-    print(f"\nОценка остальных {len(factories)} моделей (те же 5 фолдов GroupKFold)...", flush=True)
-    for fold, (tr_idx, va_idx) in enumerate(splits, 1):
-        X_tr, X_va = X_tv[tr_idx], X_tv[va_idx]
-        y_tr, y_va = y_tv[tr_idx], y_tv[va_idx]
-
-        for name, make_fn in factories.items():
-            model = make_fn(RANDOM_STATE + fold, None)
-            if name == "LightGBM":
-                model.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], callbacks=[lgb.early_stopping(80, verbose=False)])
-                best_iters[name].append(model.best_iteration_)
-            elif name == "CatBoost":
-                model.fit(X_tr, y_tr, eval_set=(X_va, y_va), use_best_model=True)
-                best_iters[name].append(model.get_best_iteration() + 1)
-            elif name == "XGBoost":
-                model.fit(X_tr, y_tr, eval_set=[(X_va, y_va)], verbose=False)
-                best_iters[name].append(model.best_iteration + 1)
-            elif name == "HistGBR":
-                model.fit(X_tr, y_tr)
-                best_iters[name].append(model.n_iter_)
-            else:
-                model.fit(X_tr, y_tr)
-
-            oof_preds[name][va_idx] = model.predict(X_va)
-
-        print(f"  Fold {fold}/{len(splits)} завершён", flush=True)
-
-    scores = {name: rmse(y_tv, pred) for name, pred in oof_preds.items()}
-    return scores, best_iters
+def save_scatter_plot(y_true, y_pred, test_rmse, out_path):
+    fig, ax = plt.subplots(figsize=(7.5, 7.5))
+    ax.scatter(y_true, y_pred, alpha=0.35, s=18, edgecolors="none", label="Тестовая выборка (20%)")
+    lims = [min(y_true.min(), y_pred.min()) - 200, max(y_true.max(), y_pred.max()) + 200]
+    ax.plot(lims, lims, "r--", linewidth=2, label="Идеал (y_pred = y_true)")
+    ax.set_xlim(lims)
+    ax.set_ylim(lims)
+    ax.set_xlabel("Фактическая высота нижней границы ОВЯ (м)")
+    ax.set_ylabel("Предсказанная высота нижней границы ОВЯ (м)")
+    ax.set_title(f"Нижняя граница ОВЯ: KernelRidge (Test RMSE = {test_rmse:.2f} м)")
+    ax.legend()
+    ax.grid(alpha=0.25)
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=150)
+    plt.close(fig)
 
 
 def main():
-    print("Загрузка и подготовка данных...")
     df, te_cols = load_and_prepare()
 
     split_idx = int(len(df) * 0.8)
@@ -404,58 +191,29 @@ def main():
     X_train_val, X_test = X_all[:split_idx], X_all[split_idx:]
     y_train_val, y_test = y_all[:split_idx], y_all[split_idx:]
 
-    dt_all = pd.to_datetime(df["timestamp"], unit="s", utc=True)
-    print("\nРазбиение 80/20 (последние 20% с конца таймлайна):")
-    print(f"  train+val (первые 80%):   {len(X_train_val)} строк | {dt_all.iloc[0]} .. {dt_all.iloc[split_idx - 1]}")
-    print(f"  test      (последние 20%): {len(X_test)} строк | {dt_all.iloc[split_idx]} .. {dt_all.iloc[-1]}")
-
-    dt_tv = dt_all.iloc[:split_idx]
+    dt_tv = pd.to_datetime(df["timestamp"].iloc[:split_idx], unit="s", utc=True)
     groups_tv = (dt_tv.dt.isocalendar().year * 100 + dt_tv.dt.isocalendar().week).astype(int).values
     splits = list(GroupKFold(n_splits=5).split(X_train_val, y_train_val, groups_tv))
 
-    trials_budget = {
-        "Ridge": 25,
-        "ElasticNet": 25,
-        "KernelRidge": 35,
-        "SVR": 25,
-        "MLP": 15,
-    }
+    val_rmse, best_params = tune_kernel_ridge(X_train_val, y_train_val, splits, n_trials=35)
 
-    all_candidates = []
-    optuna_best_params = {}
-
-    for model_type, n_trials in trials_budget.items():
-        print(f"\nПодбор {model_type} через Optuna ({n_trials} попыток)...", flush=True)
-        best_val_rmse, best_params = tune_model_optuna(model_type, X_train_val, y_train_val, splits, n_trials=n_trials)
-        optuna_best_params[model_type] = best_params
-        disp_name = f"{model_type} (Optuna)"
-        all_candidates.append((disp_name, best_val_rmse, lambda mt=model_type, bp=best_params: build_optuna_model(mt, bp, seed=RANDOM_STATE)))
-
-    other_factories = build_other_factories()
-    other_scores, best_iters = evaluate_other_models(other_factories, X_train_val, y_train_val, splits)
-
-    for name, score in other_scores.items():
-        n_est = max(50, int(np.mean(best_iters[name]) * 1.1)) if best_iters[name] else None
-        all_candidates.append((name, score, lambda n=name, ne=n_est: other_factories[n](RANDOM_STATE, ne)))
-
-    all_candidates.sort(key=lambda x: x[1])
-    print("\n--- Итоговый рейтинг всех моделей по Val (OOF) RMSE ---")
-    for rank, (name, score, _) in enumerate(all_candidates, 1):
-        print(f"  {rank:2d}. {name:22s} | Val RMSE: {score:.2f}")
-
-    best_name, best_val_rmse, build_best_fn = all_candidates[0]
-    final_model = build_best_fn()
+    final_model = build_kernel_ridge(best_params)
     final_model.fit(X_train_val, y_train_val)
     test_pred = final_model.predict(X_test)
+    test_rmse = rmse(y_test, test_pred)
 
-    print("\n================ ИТОГОВАЯ ОДИНОЧНАЯ МОДЕЛЬ (RMSE) ================")
-    print(f"Лучшая модель                : {best_name}")
-    raw_type = best_name.replace(" (Optuna)", "")
-    if raw_type in optuna_best_params:
-        print(f"Подобранные параметры        : {optuna_best_params[raw_type]}")
-    print(f"Baseline (среднее train+val) : {rmse(y_test, np.full_like(y_test, y_train_val.mean())):.2f}")
-    print(f"Val (OOF) RMSE               : {best_val_rmse:.2f}")
-    print(f"Test RMSE                    : {rmse(y_test, test_pred):.2f}")
+    save_scatter_plot(y_test, test_pred, test_rmse, SCATTER_PATH)
+
+    report = "\n".join([
+        "================ РЕЗУЛЬТАТЫ: НИЖНЯЯ ГРАНИЦА ОВЯ (RMSE) ================",
+        "Модель                : KernelRidge (Optuna)",
+        f"Подобранные параметры : {best_params}",
+        f"Val (OOF) RMSE        : {val_rmse:.2f}",
+        f"Test RMSE             : {test_rmse:.2f}",
+    ])
+    print(report)
+    with open(RESULTS_PATH, "w", encoding="utf-8") as f:
+        f.write(report + "\n")
 
 
 if __name__ == "__main__":
